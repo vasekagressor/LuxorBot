@@ -90,23 +90,26 @@ PETSUPD = [
 ]
 
 FARMS = [
-    {"name":"6U Nvidia","cost":20500000,"id":1},
-    {"name":"AntminerS9","cost":100000000,"id":2},
-    {"name":"FM2018-BT200","cost":900000000,"id":3},
+    {"name":"ASIC Miner","cost":5000,"rate":0.001,"id":1},
+    {"name":"DRAGONMINT T1","cost":60000,"rate":0.003,"id":2},
+    {"name":"FM2018-BT400","cost":700000,"rate":0.025,"id":3},
+    {"name":"Genesis Mining","cost":9000000,"rate":0.5,"id":4},
+    {"name":"GigaWatt","cost":800000000,"rate":3,"id":5},
+    {"name":"Gorilla Mining","cost":1600000000,"rate":5,"id":6},
 ]
 
 BUSINESSES = [
-    {"name":"Шаурмичная","cost":50000,"earn":400,"id":1,"icon":"🥖"},
-    {"name":"Ларёк","cost":10000,"earn":700,"id":2,"icon":"🏪"},
-    {"name":"Ресторан","cost":300000,"earn":2500,"id":3,"icon":"🍷"},
-    {"name":"Магазин","cost":500000,"earn":3800,"id":4,"icon":"🏫"},
-    {"name":"Завод","cost":1500000,"earn":8000,"id":5,"icon":"🏭"},
-    {"name":"Шахта","cost":25000000,"earn":70000,"id":6,"icon":"⛏"},
-    {"name":"Офис","cost":80000000,"earn":220000,"id":7,"icon":"🏢"},
-    {"name":"Разработка игр","cost":150000000,"earn":300000,"id":8,"icon":"🕹"},
-    {"name":"Нефтевышка","cost":500000000,"earn":700000,"id":9,"icon":"🏜"},
-    {"name":"Атомная электростанция","cost":800000000,"earn":1000000,"id":10,"icon":"💡"},
-    {"name":"Космическое агентство","cost":50000000000,"earn":50000000,"id":11,"icon":"🗺"},
+    {"name":"Сервер в Minecraft","cost":500000,"earn":10000,"id":1,"icon":"🌳"},
+    {"name":"Продажа палёных вещей","cost":3200000,"earn":39000,"id":2,"icon":"👕"},
+    {"name":"Ночной клуб","cost":21000000,"earn":150000,"id":3,"icon":"🕺"},
+    {"name":"Магазин электронных сигарет","cost":130000000,"earn":600000,"id":4,"icon":"🏪"},
+    {"name":"Кальянная","cost":900000000,"earn":2400000,"id":5,"icon":"🚬"},
+    {"name":"Бордель","cost":6000000000,"earn":9600000,"id":6,"icon":"👯"},
+    {"name":"Торговля оружием","cost":38000000000,"earn":38000000,"id":7,"icon":"🔫"},
+    {"name":"Межпланетный экспресс","cost":250000000000,"earn":150000000,"id":8,"icon":"🚀"},
+    {"name":"Адронный коллайдер","cost":5000,"earn":80,"id":9,"icon":"🌌","currency":"matter","second_business":True},
+    {"name":"Колонизация Марса","cost":500000000000,"earn":600000000,"id":10,"icon":"🌠"},
+    {"name":"Gorilla Network","cost":5000000000000,"earn":2000000000,"id":11,"icon":"🦍"},
 ]
 
 WORKS = [

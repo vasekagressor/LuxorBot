@@ -1,5 +1,4 @@
 @echo off
-title Bot Gorilla (Python)
-cd /d %~dp0
-python app.py
+cd /d "%~dp0"
+py -3.9 app.py
 pause
