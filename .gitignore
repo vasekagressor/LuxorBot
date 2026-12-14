@@ -1,1 +1,6 @@
 config.py
+database/
+__pycache__/
+.vscode/
+app copy.py
+debug.log

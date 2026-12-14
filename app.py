@@ -1,5 +1,7 @@
 import asyncio
 import aiohttp
+import sys
+import time
 from difflib import get_close_matches
 from html import escape as html_escape
 import random
@@ -18,12 +20,17 @@ from aiogram.types import (
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramUnauthorizedError,
+)
 
 from config import BOT_TOKEN, OWNER_ID
 from utils import sp, rn, gi, decl, rnd, pick, ROTATE_TEXT
 from data import (CARS, YACHTS, AIRPLANES, HELICOPTERS, HOMES, APARTMENTS,
-                  PHONES, PETS, PETSUPD, FARMS, BUSINESSES, WORKS)
+                  PHONES, PETS, PETSUPD, FARMS, BUSINESSES, LEGACY_BUSINESS_9, WORKS)
 from advanced_systems import (
     cancel_active_auction,
     get_newbie_path_text,
@@ -39,6 +46,14 @@ dp = Dispatcher()
 
 BTC = 6000
 PROMO = {"enabled": False, "used": 0, "limit": 100, "type": "balance", "value": 1000000}
+
+
+def get_ordinary_business(business_id):
+    if business_id == LEGACY_BUSINESS_9["id"]:
+        return LEGACY_BUSINESS_9
+    return BUSINESSES[business_id - 1]
+
+
 COMMAND_SUGGESTIONS = {
     "помощь": "Помощь",
     "меню": "Меню",
@@ -103,6 +118,7 @@ COMMAND_SUGGESTIONS = {
     "курс": "Курс",
     "биткоин": "Биткоин [количество]",
     "топ": "Топ",
+    "топ деньги": "Топ деньги",
     "бонус": "Бонус",
     "брак": "Брак [ID]",
     "браки": "Браки",
@@ -110,6 +126,8 @@ COMMAND_SUGGESTIONS = {
     "дата": "Дата [ID]",
     "репорт": "Репорт [текст]",
     "реп": "Реп [текст]",
+    "правила": "Правила",
+    "rules": "Правила",
     "реши": "Реши [пример]",
     "копать": "Копать [железо/золото/алмазы]",
     "железо": "Железо",
@@ -279,6 +297,7 @@ MENU_ACTIONS = {
     "sell": ("➖ Продать [предмет]", None, "Продать [предмет]", 0, False),
     "bitcoin": ("💽 Биткоин [количество]", None, "Биткоин [количество]", 0, False),
     "top": ("🏆 Топ", "топ", None, 0, False),
+    "top_money": ("💰 Топ деньги", "топ деньги", None, 0, False),
     "bonus": ("💎 Бонус", "бонус", None, 0, False),
     "donate": ("🎁 Донат", "донат", None, 0, False),
     "promo": ("🎟 Промо [код]", None, "Промо [код]", 0, False),
@@ -363,7 +382,7 @@ MENU_ACTIONS = {
 MENU_SECTIONS = {
     "fun": ("🍀 Развлечения", ["help", "joke", "reverse", "ball", "chance", "chance_alias", "probability", "choose"]),
     "games": ("🎮 Игры", ["games", "dice", "casino", "race", "crash", "crash_bet", "trade", "cups", "safe", "dig", "dig_iron", "dig_gold", "dig_diamonds", "taxi", "hack", "hike", "rate"]),
-    "economy": ("💰 Баланс и экономика", ["profile", "balance", "bank", "bank_deposit", "bank_withdraw", "transfer", "rating", "rating_buy", "nickname", "mention_on", "mention_off", "notifications_on", "notifications_off", "shop", "sell", "bitcoin", "top", "bonus", "donate", "promo", "date", "report", "referrals"]),
+    "economy": ("💰 Баланс и экономика", ["profile", "balance", "bank", "bank_deposit", "bank_withdraw", "transfer", "rating", "rating_buy", "nickname", "mention_on", "mention_off", "notifications_on", "notifications_off", "shop", "sell", "bitcoin", "top", "top_money", "bonus", "donate", "promo", "date", "report", "referrals"]),
     "work": ("💼 Работа и бизнес", ["jobs", "job_apply", "work", "fire", "businesses", "business_buy", "business", "business_upgrade", "business_withdraw"]),
     "property": ("🚗 Имущество", ["cars", "yachts", "airplanes", "helicopters", "homes", "apartments", "phones", "pets", "pet_buy", "pet", "pet_upgrade", "pet_hike", "farms", "farm_buy", "farm", "printers", "printer_select", "printer", "printer_collect", "printer_refill", "cases", "case_open", "case_info", "auction", "wardrobe"]),
     "progress": ("🌌 Развитие", ["planets", "planet_status", "planet_start", "boss", "boss_attack", "boss_strength", "totem", "totem_upgrade", "captcha", "quests", "matter", "plate", "path", "experience", "iron", "gold", "diamonds"]),
@@ -494,17 +513,36 @@ async def handle_inline_menu(callback: CallbackQuery):
     return await callback.answer("Кнопка не найдена.", show_alert=True)
 
 # ---------- background tasks ----------
+async def _fetch_btc_price():
+    """Return current BTC price in USD from a working source, or None."""
+    sources = [
+        (
+            "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
+            lambda data: data["bitcoin"]["usd"],
+        ),
+        (
+            "https://api.coinbase.com/v2/prices/BTC-USD/spot",
+            lambda data: data["data"]["amount"],
+        ),
+    ]
+    async with aiohttp.ClientSession() as session:
+        for url, extract in sources:
+            try:
+                async with session.get(url, timeout=10) as r:
+                    data = await r.json()
+                    price = extract(data)
+                    if price:
+                        return int(float(price))
+            except Exception:
+                continue
+    return None
+
 async def btc_updater():
     global BTC
     while True:
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get("https://api.cryptonator.com/api/ticker/btc-usd") as r:
-                    data = await r.json()
-                    if data.get("ticker") and data["ticker"].get("price"):
-                        BTC = int(float(data["ticker"]["price"]))
-        except Exception:
-            pass
+        price = await _fetch_btc_price()
+        if price is not None:
+            BTC = price
         await asyncio.sleep(60)
 
 async def business_income():
@@ -513,9 +551,21 @@ async def business_income():
         users = await db.get_all_users()
         for u in users:
             if u["business"]:
-                biz = next((b for b in BUSINESSES if b["id"] == u["business"]), None)
-                if biz:
-                    await db.update_user(u["id"], biz=u["biz"] + biz["earn"])
+                biz = get_ordinary_business(u["business"])
+                await db.update_user(
+                    u["id"],
+                    biz=u["biz"] + biz["earn"] * max(u["bizlvl"], 1),
+                )
+            if u["matter_business"]:
+                matter_biz = next(
+                    (b for b in BUSINESSES if b["id"] == u["matter_business"]),
+                    None,
+                )
+                if matter_biz:
+                    await db.update_user(
+                        u["id"],
+                        matter_biz=u["matter_biz"] + matter_biz["earn"],
+                    )
 
 # ---------- middleware ----------
 @dp.message.middleware()
@@ -555,7 +605,7 @@ async def user_middleware(handler, event: Message, data):
 
 # ---------- commands ----------
 @dp.message(COMMAND_TEXT == "помощь")
-@dp.message(COMMAND_TEXT == "📚 Помощь")
+@dp.message(COMMAND_TEXT == "📚 помощь")
 @dp.message(COMMAND_TEXT.in_({"commands", "cmds", "menu", "начать"}))
 @dp.message(Command("start", "help", "помощь", "команды", "меню", ignore_case=True))
 async def cmd_help(msg: Message, user):
@@ -626,9 +676,12 @@ async def cmd_help_detail(msg: Message, user):
         "продать": 'Команда «Продать [предмет]» продаёт имущество, ресурсы, рейтинг или биткоины.',
         "передать": 'Команда «Передать [ID] [сумма]» переводит деньги другому игроку.',
         "топ": 'Команда «Топ» показывает игроков с самым высоким рейтингом.',
+        "топ деньги": 'Команда «Топ деньги» показывает игроков с самым большим балансом.',
         "брак": 'Команды «Брак [ID]», «Браки» и «Развод» управляют браком.',
         "дата": 'Команда «Дата [ID]» показывает дату регистрации игрока.',
         "репорт": 'Команда «Репорт [текст]» отправляет сообщение владельцу бота.',
+        "правила": 'Команда «Правила» или /rules показывает правила бота.',
+        "rules": 'Команда «Правила» или /rules показывает правила бота.',
         "босс": 'Команды «Босс», «Босс удар» и «Босс сила [1-50]».',
         "кейс": 'Команды «Кейсы [номер] [количество]», «Кейс открыть [номер] [количество]» и «Кейс инфо [номер]».',
         "принтер": 'Команды «Принтеры [номер]», «Принтер», «Принтер снять» и «Принтер заправить».',
@@ -645,10 +698,82 @@ async def cmd_help_detail(msg: Message, user):
     if text:
         await reply(msg, f"📖 {text}")
 
+RULES_TEXT = (
+    "📜 <b>Правила Bot Gorilla</b>\n"
+    "<i>Что разрешено, что запрещено и какие наказания действуют.</i>\n"
+    "\n"
+    "🚫 <b>Основные правила</b>\n"
+    "\n"
+    "1️⃣ <b>Сделки за реальные ценности</b>\n"
+    "Запрещены покупка, продажа, обмен, передача и <b>попытки таких действий</b> "
+    "с игровой валютой, аккаунтами, бустом, услугами или внутриигровыми предметами "
+    "за реальные ценности вне официального магазина Bot Gorilla. Обмен «$ на GB» внутри игры разрешён.\n"
+    "\n"
+    "2️⃣ <b>Автоматизация и аккаунты</b>\n"
+    "Запрещены скрипты, кликеры, сторонние боты и передача игрового аккаунта. "
+    "Одному человеку разрешено до <b>4 аккаунтов</b>: 1 основной и не более 3 дополнительных.\n"
+    "\n"
+    "3️⃣ <b>Использование багов</b>\n"
+    "Запрещено осознанно использовать ошибки бота для выгоды и передавать полученное "
+    "через баг другим. Если нашли баг — прекратите и отправьте «Репорт [описание]».\n"
+    "\n"
+    "4️⃣ <b>Мошенничество и обман</b>\n"
+    "Запрещены скам, умышленный обман, поддельные доказательства и махинации с оплатами.\n"
+    "\n"
+    "5️⃣ <b>Просьбы от имени администрации</b>\n"
+    "Администрация не просит переводить валюту на личный профиль — такие просьбы подозрительны.\n"
+    "\n"
+    "6️⃣ <b>Оскорбления и травля</b>\n"
+    "Запрещены оскорбления, угрозы, травля, дискриминация и другое токсичное поведение.\n"
+    "\n"
+    "7️⃣ <b>Флуд и спам</b> — запрещены в комментариях, беседах и репортах.\n"
+    "\n"
+    "8️⃣ <b>Комментарии от сообщества</b> — нельзя писать от имени группы/сообщества.\n"
+    "\n"
+    "9️⃣ <b>Посторонняя реклама</b> — запрещена, если не относится к Bot Gorilla.\n"
+    "\n"
+    "🔟 <b>Никнеймы</b> — без мата, оскорблений, рекламы и мешающих символов.\n"
+    "\n"
+    "1️⃣1️⃣ <b>Помощь нарушителям</b>\n"
+    "Запрещено осознанно скрывать нарушение, сохранять незаконную выгоду, "
+    "подделывать доказательства и обходить блокировку.\n"
+    "\n"
+    "1️⃣2️⃣ <b>Фиктивные сделки с одеждой</b> — запрещены.\n"
+    "\n"
+    "1️⃣3️⃣ <b>Искусственный онлайн</b> — запрещено поддерживать статус «в сети» для выгоды.\n"
+    "\n"
+    "1️⃣4️⃣ <b>Игровые ценности</b> — не привязаны к реальным деньгам.\n"
+    "\n"
+    "1️⃣5️⃣ <b>Перенос прогресса</b> — администрация не переносит прогресс на другой аккаунт.\n"
+    "\n"
+    "1️⃣6️⃣ <b>Официальные покупки</b> — только через официальный сайт проекта.\n"
+    "\n"
+    "🌍 <b>Где действуют правила</b>\n"
+    "Нарушения, связанные с игрой (баги, мошенничество, обход блокировок), оцениваются везде. "
+    "Правила общения действуют на площадках проекта и в чатах, где есть бот.\n"
+    "\n"
+    "⚖ <b>Если не согласны с наказанием</b>\n"
+    "Отправьте репорт с игровым ID, причиной/датой блокировки и обоснованием.\n"
+    "\n"
+    "🔗 <b>Документы:</b>\n"
+    "<a href=\"https://gorillabot.ru/agreement.pdf\">Пользовательское соглашение</a> · "
+    "<a href=\"https://gorillabot.ru/privacy.pdf\">Политика конфиденциальности</a> · "
+    "<a href=\"https://gorillabot.ru\">Официальный сайт</a>\n"
+    "\n"
+    "⚠️ Незнание правил не освобождает от ответственности. "
+    "За действия на аккаунте отвечает его владелец."
+)
+
+
+@dp.message(COMMAND_TEXT.in_({"rules", "/rules", "правила"}))
+async def cmd_rules(msg: Message, user):
+    await reply(msg, RULES_TEXT)
+
+
 @dp.message(COMMAND_TEXT.regexp(r"^переверни\s(.+)$"))
 async def cmd_reverse(msg: Message, user):
     m = msg.text.split(" ", 1)[1]
-    out = "".join(ROTATE_TEXT.get(c.lower(), "") for c in m)
+    out = "".join(ROTATE_TEXT.get(c.lower(), c) for c in m)
     await reply(msg, f'🔄 держи: "{out[::-1]}"')
 
 @dp.message(COMMAND_TEXT == "анекдот")
@@ -697,7 +822,7 @@ async def cmd_profile(msg: Message, user):
             text += f"👬 Партнер: {partner['tag']}\n"
     text += f"🌟 Уровень: {user['level']} [{user['exp']}/24]\n"
     has_props = any([user["transport_car"],user["transport_yacht"],user["transport_airplane"],user["transport_helicopter"],
-                     user["realty_home"],user["realty_apartment"],user["misc_phone"],user["misc_farm"],user["business"],user["misc_pet"]])
+                     user["realty_home"],user["realty_apartment"],user["misc_phone"],user["misc_farm"],user["business"],user["matter_business"],user["misc_pet"]])
     if has_props:
         text += "\n🔑 Имущество:\n"
         if user["transport_car"]: text += f"⠀🚗 Машина: {CARS[user['transport_car']-1]['name']}\n"
@@ -709,7 +834,10 @@ async def cmd_profile(msg: Message, user):
         if user["misc_phone"]: text += f"⠀📱 Телефон: {PHONES[user['misc_phone']-1]['name']}\n"
         if user["misc_pet"]: text += f"⠀🐌 Питомец: {PETS[user['misc_pet']-1]['name']}\n"
         if user["misc_farm"]: text += f"⠀🔋 Фермы: {FARMS[user['misc_farm']-1]['name']} (x{user['farms']})\n"
-        if user["business"]: text += f"⠀{BUSINESSES[user['business']-1]['icon']} {BUSINESSES[user['business']-1]['name']}\n"
+        if user["business"]:
+            business = get_ordinary_business(user["business"])
+            text += f"⠀{business['icon']} {business['name']}\n"
+        if user["matter_business"]: text += f"⠀{BUSINESSES[user['matter_business']-1]['icon']} {BUSINESSES[user['matter_business']-1]['name']}\n"
     text += f"\n📗 Дата регистрации: {user['regDate']}"
     path_notice = await record_newbie_step(user["id"], 1)
     await reply(msg, f"👤 твой профиль:\n{text}" + (f"\n\n{path_notice}" if path_notice else ""))
@@ -765,13 +893,13 @@ async def cmd_transfer(msg: Message, user):
     val = parse_money(parts[2], user["balance"])
     if val is None:
         return
-    if not user["settings_trade"]:
-        return await reply(msg, "у вас установлен бан передачи 😒")
     if val > user["balance"]:
         return await reply(msg, f"недостаточно денег\n💰 Баланс: {sp(user['balance'])}$")
     target = await db.get_user_by_uid(uid)
     if not target or target["uid"] == user["uid"]:
         return await reply(msg, "укажите ID игрока из его профиля. 😒")
+    if not target["settings_trade"]:
+        return await reply(msg, "этому игроку запрещены переводы 😒")
     if not await db.transfer_balance(user["id"], target["id"], val):
         return await reply(msg, f"недостаточно денег\n💰 Баланс: {sp(user['balance'])}$")
     await record_quest(user["id"], 8)
@@ -834,6 +962,27 @@ async def cmd_shop(msg: Message, user):
 @dp.message(COMMAND_TEXT.regexp(r"^продать\s+(.+)$"))
 async def cmd_sell(msg: Message, user):
     item = msg.text.split(" ", 1)[1].lower()
+    if "коллайдер" in item or item == "бизнес 9":
+        if not user["matter_business"]:
+            return await reply(msg, "у вас нет адронного коллайдера. 😒")
+        biz = BUSINESSES[user["matter_business"]-1]
+        refund = int(biz["cost"] * 0.85)
+        total_matter = refund + user["matter_biz"]
+        await db.update_user(
+            user["id"],
+            matter=user["matter"] + total_matter,
+            matter_business=0,
+            matter_biz=0,
+        )
+        return await reply(
+            msg,
+            f"вы продали «{biz['name']}» за {sp(refund)} материи."
+            + (
+                f"\nТакже получено {sp(user['matter_biz'])} материи с его счёта."
+                if user["matter_biz"]
+                else ""
+            ),
+        )
     mapping = {
         "машин": ("transport_car", CARS),
         "яхт": ("transport_yacht", YACHTS),
@@ -851,7 +1000,10 @@ async def cmd_sell(msg: Message, user):
             idx = user[field]
             if not idx:
                 return await reply(msg, f"у вас нет этого. 😒")
-            cost = int(arr[idx-1]["cost"] * 0.85)
+            owned_item = (
+                get_ordinary_business(idx) if field == "business" else arr[idx-1]
+            )
+            cost = int(owned_item["cost"] * 0.85)
             if field == "misc_farm":
                 cost *= user["farms"]
             updates = {field: 0, "balance": user["balance"] + cost}
@@ -966,16 +1118,16 @@ async def cmd_pet_upgrade(msg: Message, user):
 async def cmd_pet_hike(msg: Message, user):
     if user["misc_pet"] < 1:
         return await reply(msg, "у Вас нет питомца. 😒")
-    if user["timers_poxod"]:
+    if db.timer_active(user, "timers_poxod"):
         return await reply(msg, "вы сможете отправить питомца в поход через 60 минут. 😒")
     cash = random.randint(736, 2879)
-    await db.update_user(user["id"], balance=user["balance"]+cash, timers_poxod=1)
+    await db.update_user(user["id"], balance=user["balance"]+cash)
+    await db.set_timer(user["id"], "timers_poxod", 3600)
     await reply(msg, f"ваш питомец нашёл в походе {sp(cash)}$. Улучшайте своего питомца! 😯")
-    asyncio.create_task(reset_timer(user["id"], "timers_poxod", 3600))
 
 @dp.message(COMMAND_TEXT == "поход")
 async def cmd_hike(msg: Message, user):
-    if user["timers_poxod2"]:
+    if db.timer_active(user, "timers_poxod2"):
         return await reply(msg, "вы сегодня уже были в походе. 😒")
     prize = random.randint(1, 8)
     rewards = {
@@ -989,29 +1141,67 @@ async def cmd_hike(msg: Message, user):
         8: ("rating", 4, "4👑"),
     }
     field, amount, label = rewards[prize]
-    await db.update_user(
-        user["id"], **{field: user[field] + amount, "timers_poxod2": 1}
-    )
+    await db.update_user(user["id"], **{field: user[field] + amount})
+    await db.set_timer(user["id"], "timers_poxod2", 86400)
     await reply(msg, f"находясь в походе, вы нашли {label} 😯")
-    asyncio.create_task(reset_timer(user["id"], "timers_poxod2", 86400))
-
-async def reset_timer(user_id, field, seconds):
-    await asyncio.sleep(seconds)
-    await db.update_user(user_id, **{field: 0})
 
 # ----- бизнес -----
 @dp.message(COMMAND_TEXT.regexp(r"^бизнесы(\s\d+)?$"))
+@dp.message(COMMAND_TEXT.regexp(r"^бизнес\s+\d+$"))
 async def cmd_buy_biz(msg: Message, user):
     parts = msg.text.split()
     if len(parts) < 2:
-        lines = "\n".join(f"{'🔸' if user['business']==b['id'] else '🔹'} {b['id']}. {b['name']} - {sp(b['cost'])}$\n⠀ ⠀Прибыль: {sp(b['earn'])}$/час" for b in BUSINESSES)
-        return await reply(msg, f"🏢 бизнесы:\n{lines}\n\nДля покупки: \"Бизнесы [номер]\"")
+        lines = []
+        for biz in BUSINESSES:
+            is_owned = (
+                user["matter_business"] == biz["id"]
+                if biz.get("second_business")
+                else user["business"] == biz["id"]
+            )
+            cost_currency = "материи" if biz.get("currency") == "matter" else "$"
+            income_currency = "материи" if biz.get("currency") == "matter" else "$"
+            lines.append(
+                f"{'🔸' if is_owned else '🔹'} {biz['id']}. {biz['name']}: "
+                f"{sp(biz['cost'])} {cost_currency}\n"
+                f"⠀ ⠀Прибыль: {sp(biz['earn'])} {income_currency}/час"
+            )
+        legacy_note = ""
+        if user["business"] == LEGACY_BUSINESS_9["id"]:
+            legacy_note = (
+                f"\n\n💼 Ваш прежний обычный бизнес сохранён: "
+                f"{LEGACY_BUSINESS_9['name']}."
+            )
+        return await reply(
+            msg,
+            "🏢 бизнесы:\n" + "\n\n".join(lines)
+            + "\n\n💡 Можно иметь только один обычный бизнес."
+            + "\n🆕 Адронный коллайдер можно использовать как второй."
+            + legacy_note
+            + "\n🛒 Для покупки введите «Бизнес [номер]».",
+        )
     try: num = int(parts[1])
     except: return
     biz = next((b for b in BUSINESSES if b["id"]==num), None)
     if not biz: return
+    if biz.get("second_business"):
+        if user["matter_business"]:
+            return await reply(msg, "у вас уже есть адронный коллайдер. 😒")
+        if user["matter"] < biz["cost"]:
+            return await reply(msg, "недостаточно материи. 😒")
+        await db.update_user(
+            user["id"],
+            matter=user["matter"] - biz["cost"],
+            matter_business=biz["id"],
+            matter_biz=0,
+        )
+        return await reply(
+            msg,
+            f"вы купили «{biz['name']}» за {sp(biz['cost'])} материи 🛒"
+            "\nЭтот бизнес можно использовать вместе с обычным.",
+        )
     if user["business"]:
-        return await reply(msg, f"у вас уже есть бизнес ({BUSINESSES[user['business']-1]['name']}), введите \"Продать бизнес\". 😒")
+        business = get_ordinary_business(user["business"])
+        return await reply(msg, f"у вас уже есть бизнес ({business['name']}), введите \"Продать бизнес\". 😒")
     if user["balance"] < biz["cost"]:
         return await reply(msg, "недостаточно денег. 😒")
     await db.update_user(user["id"], balance=user["balance"]-biz["cost"], business=biz["id"], bizlvl=1)
@@ -1019,18 +1209,37 @@ async def cmd_buy_biz(msg: Message, user):
 
 @dp.message(COMMAND_TEXT == "бизнес")
 async def cmd_biz_info(msg: Message, user):
-    if not user["business"]:
+    if not user["business"] and not user["matter_business"]:
         return await reply(msg, "у Вас нет бизнеса! 😒\nДля выбора отправьте «Бизнесы»")
-    biz = BUSINESSES[user["business"]-1]
-    lvlcash = biz["earn"] * user["bizlvl"]
-    updprice = int(biz["cost"] * 2) * user["bizlvl"]
-    await reply(msg, f"статистика \"{biz['name']}\":\n💸 Прибыль: {sp(lvlcash)}$/час\n💰 На счёте: {sp(user['biz'])}$\n🌟 Уровень: {user['bizlvl']}\n✅ Стоимость улучшения: {sp(updprice)}$")
+    sections = []
+    if user["business"]:
+        biz = get_ordinary_business(user["business"])
+        lvlcash = biz["earn"] * user["bizlvl"]
+        updprice = int(biz["cost"] * 2) * user["bizlvl"]
+        sections.append(
+            f"🏢 {biz['name']}:\n"
+            f"💸 Прибыль: {sp(lvlcash)}$/час\n"
+            f"💰 На счёте: {sp(user['biz'])}$\n"
+            f"🌟 Уровень: {user['bizlvl']}\n"
+            f"✅ Стоимость улучшения: {sp(updprice)}$"
+        )
+    if user["matter_business"]:
+        biz = BUSINESSES[user["matter_business"]-1]
+        sections.append(
+            f"🌌 {biz['name']}:\n"
+            f"💠 Прибыль: {sp(biz['earn'])} материи/час\n"
+            f"💠 На счёте: {sp(user['matter_biz'])} материи\n"
+            "🆕 Можно иметь вместе с обычным бизнесом."
+        )
+    await reply(msg, "статистика бизнеса:\n\n" + "\n\n".join(sections))
 
 @dp.message(COMMAND_TEXT == "бизнес улучшить")
 async def cmd_biz_upgrade(msg: Message, user):
     if not user["business"]:
+        if user["matter_business"]:
+            return await reply(msg, "адронный коллайдер нельзя улучшить. 😒")
         return await reply(msg, "у Вас нет бизнеса! 😒")
-    biz = BUSINESSES[user["business"]-1]
+    biz = get_ordinary_business(user["business"])
     price = int(biz["cost"] * 2) * user["bizlvl"]
     if user["balance"] < price:
         return await reply(msg, "недостаточно денег. 😒")
@@ -1039,16 +1248,28 @@ async def cmd_biz_upgrade(msg: Message, user):
 
 @dp.message(COMMAND_TEXT == "бизнес снять")
 async def cmd_biz_withdraw(msg: Message, user):
-    if not user["business"]:
+    if not user["business"] and not user["matter_business"]:
         await record_quest(user["id"], 5, success=False)
         return await reply(msg, "у Вас нет бизнеса! 😒")
-    if not user["biz"]:
+    cash_amount = user["biz"] if user["business"] else 0
+    matter_amount = user["matter_biz"] if user["matter_business"] else 0
+    if not cash_amount and not matter_amount:
         await record_quest(user["id"], 5, success=False)
         return await reply(msg, "у вас нет денег на счёте этого бизнеса. 😒")
-    amount = user["biz"]
-    await db.update_user(user["id"], balance=user["balance"]+amount, biz=0)
+    await db.update_user(
+        user["id"],
+        balance=user["balance"] + cash_amount,
+        matter=user["matter"] + matter_amount,
+        biz=0,
+        matter_biz=0,
+    )
     await record_quest(user["id"], 5)
-    await reply(msg, f"вы сняли со счёта бизнеса {sp(amount)}$ 😯")
+    payouts = []
+    if cash_amount:
+        payouts.append(f"{sp(cash_amount)}$")
+    if matter_amount:
+        payouts.append(f"{sp(matter_amount)} материи")
+    await reply(msg, f"вы сняли со счёта бизнеса {' и '.join(payouts)} 😯")
 
 # ----- работа -----
 @dp.message(COMMAND_TEXT.regexp(r"^работа\s+(\d+)$"))
@@ -1079,18 +1300,18 @@ async def cmd_jobs(msg: Message, user):
 async def cmd_work(msg: Message, user):
     if not user["work"]:
         return await reply(msg, "вы нигде не работаете 😩\nДля трудоустройства введите \"Работа\" 👔")
-    if user["timers_hasWorked"]:
+    if db.timer_active(user, "timers_hasWorked"):
         return await reply(msg, "рабочий день закончен.\n⏳ Вы сможете работать через 10 минут")
     work = WORKS[user["work"]-1]
     earn = random.randint(work["min"], work["max"])
-    await db.update_user(user["id"], balance=user["balance"]+earn, exp=user["exp"]+1, timers_hasWorked=1)
+    await db.update_user(user["id"], balance=user["balance"]+earn, exp=user["exp"]+1)
+    await db.set_timer(user["id"], "timers_hasWorked", 600)
     path_notice = await record_newbie_step(user["id"], 4)
     await reply(
         msg,
         f"рабочий день закончен\n💵 Вы заработали {sp(earn)}$"
         + (f"\n\n{path_notice}" if path_notice else ""),
     )
-    asyncio.create_task(reset_timer(user["id"], "timers_hasWorked", 600))
 
 @dp.message(COMMAND_TEXT == "уволиться")
 async def cmd_fire(msg: Message, user):
@@ -1102,6 +1323,9 @@ async def cmd_fire(msg: Message, user):
 # ----- игры -----
 @dp.message(COMMAND_TEXT.regexp(r"^(кубик|куб)\s+([1-6])$"))
 async def cmd_dice(msg: Message, user):
+    if db.timer_active(user, "timers_dice"):
+        return await reply(msg, "подожди немного перед следующей игрой. ⏳")
+    await db.set_timer(user["id"], "timers_dice", 60)
     n = int(msg.text.split()[1])
     r = random.randint(1, 6)
     if r == n:
@@ -1201,7 +1425,7 @@ async def cmd_cups(msg: Message, user):
     if val > user["balance"]:
         return await reply(msg, f"у Вас недостаточно денег 😔\n💰 Баланс: {sp(user['balance'])}$")
     cup = random.randint(1, 3)
-    mult = pick([0.95,0.90,0.85,0.80,0.75,0.70,0.65])
+    mult = pick([1.8,2.0,2.2,2.5])
     if cup == choice:
         new_bal = user["balance"] - val + int(val * mult)
         await db.update_user(user["id"], balance=new_bal)
@@ -1215,8 +1439,11 @@ async def cmd_cups(msg: Message, user):
 
 @dp.message(COMMAND_TEXT.regexp(r"^сейф\s+(\d+)$"))
 async def cmd_safe(msg: Message, user):
+    if db.timer_active(user, "timers_safe"):
+        return await reply(msg, "подожди немного перед следующей попыткой. ⏳")
     n = int(msg.text.split()[1])
     if n < 10 or n >= 100: return
+    await db.set_timer(user["id"], "timers_safe", 1800)
     r = random.randint(10, 99)
     if r == n:
         await db.update_user(user["id"], balance=user["balance"]+10000000000)
@@ -1249,13 +1476,26 @@ async def cmd_top(msg: Message, user):
     text = "топ игроков:\n" + "\n".join(lines) + f"\n—————————————————\n{my_rank}. {user['tag']} — 👑{sp(user['rating'])} | ${rn(user['balance'])}"
     await reply(msg, text)
 
+@dp.message(COMMAND_TEXT.in_({"топ деньги", "топ по деньгам", "топ баланс"}))
+async def cmd_top_money(msg: Message, user):
+    users = await db.get_all_users()
+    ordered = sorted(users, key=lambda x: x["balance"], reverse=True)
+    top = ordered[:10]
+    lines = []
+    for i, u in enumerate(top):
+        medal = "🔟" if i == 9 else f"{i+1}."
+        lines.append(f"{medal} {u['tag']} — ${sp(u['balance'])}")
+    my_rank = next((i+1 for i, u in enumerate(ordered) if u["id"] == user["id"]), "?")
+    text = "💰 топ игроков по деньгам:\n" + "\n".join(lines) + f"\n—————————————————\n{my_rank}. {user['tag']} — ${sp(user['balance'])}"
+    await reply(msg, text)
+
 # ----- бонус -----
-@dp.message(COMMAND_TEXT.in_({"бонус", "🔑 Бонус"}))
+@dp.message(COMMAND_TEXT.in_({"бонус", "🔑 бонус"}))
 async def cmd_bonus(msg: Message, user):
-    if user["timers_bonus"]:
+    if db.timer_active(user, "timers_bonus"):
         return await reply(msg, "бонус можно получить раз в 24 часа 😒")
     prize = random.randint(1, 12)
-    updates = {"timers_bonus": 1}
+    updates = {}
     if prize == 1:
         updates["balance"] = user["balance"] + 50000; txt = "вы выиграли 50.000$ 😯"
     elif prize == 2:
@@ -1281,9 +1521,9 @@ async def cmd_bonus(msg: Message, user):
     else:
         updates["bank"] = user["bank"] + 50000000; txt = "вы выиграли 50.000.000$ на банковский счёт 😯"
     await db.update_user(user["id"], **updates)
+    await db.set_timer(user["id"], "timers_bonus", 86400)
     path_notice = await record_newbie_step(user["id"], 2)
     await reply(msg, txt + (f"\n\n{path_notice}" if path_notice else ""))
-    asyncio.create_task(reset_timer(user["id"], "timers_bonus", 86400))
 
 # ----- брак -----
 @dp.message(COMMAND_TEXT.regexp(r"^брак\s+(\d+)$"))
@@ -1378,13 +1618,27 @@ async def cmd_calc(msg: Message, user):
 async def cmd_dig_info(msg: Message, user):
     await reply(msg, "использование: «копать железо/золото/алмазы» 😒")
 
+async def _spend_energy(user):
+    """Apply time-based regen, then spend 1 energy. Returns (energy, updates) or None if tired."""
+    updates = db.regen_energy(user)
+    energy = updates.get("energy", user["energy"])
+    if energy < 1:
+        if updates:
+            await db.update_user(user["id"], **updates)
+        return None
+    new_energy = energy - 1
+    updates["energy"] = new_energy
+    updates["last_energy_at"] = time.time() if new_energy < db.ENERGY_MAX else 0
+    return new_energy, updates
+
 @dp.message(COMMAND_TEXT == "копать железо")
 async def cmd_dig_iron(msg: Message, user):
-    if user["energy"] < 1:
+    spent = await _spend_energy(user)
+    if spent is None:
         return await reply(msg, "вы сильно устали.\n⚠ Энергия появляется каждые 5 минут!")
+    e, updates = spent
     got = random.randint(16, 97)
-    e = user["energy"] - 1
-    await db.update_user(user["id"], energy=e, opit=user["opit"]+1, zhelezo=user["zhelezo"]+got)
+    await db.update_user(user["id"], **updates, opit=user["opit"]+1, zhelezo=user["zhelezo"]+got)
     await record_quest(user["id"], 10, amount=user["opit"] + 1, absolute=True)
     path_notice = await record_newbie_step(user["id"], 5)
     if e > 0:
@@ -1399,45 +1653,38 @@ async def cmd_dig_iron(msg: Message, user):
             f"+{got} железа.\nЭнергия закончилась. ⚠"
             + (f"\n\n{path_notice}" if path_notice else ""),
         )
-        asyncio.create_task(reset_energy(user["id"]))
 
 @dp.message(COMMAND_TEXT == "копать золото")
 async def cmd_dig_gold(msg: Message, user):
     if user["opit"] < 300:
         return await reply(msg, "чтобы копать золото нужно больше 300 опыта. ⚠")
-    if user["energy"] < 1:
+    spent = await _spend_energy(user)
+    if spent is None:
         return await reply(msg, "вы сильно устали.\n⚠ Энергия появляется каждые 5 минут!")
+    e, updates = spent
     got = random.randint(5, 35)
-    e = user["energy"] - 1
-    await db.update_user(user["id"], energy=e, opit=user["opit"]+5, zoloto=user["zoloto"]+got)
+    await db.update_user(user["id"], **updates, opit=user["opit"]+5, zoloto=user["zoloto"]+got)
     await record_quest(user["id"], 10, amount=user["opit"] + 5, absolute=True)
     if e > 0:
         await reply(msg, f"+{got} золота.\n💡 Энергия: {e}, опыт: {user['opit']+5}")
     else:
         await reply(msg, f"+{got} золота.\nЭнергия закончилась. ⚠")
-        asyncio.create_task(reset_energy(user["id"]))
 
 @dp.message(COMMAND_TEXT == "копать алмазы")
 async def cmd_dig_diamond(msg: Message, user):
     if user["opit"] < 3000:
         return await reply(msg, "чтобы копать алмазы нужно больше 3000 опыта. ⚠")
-    if user["energy"] < 1:
+    spent = await _spend_energy(user)
+    if spent is None:
         return await reply(msg, "вы сильно устали.\n⚠ Энергия появляется каждые 5 минут!")
+    e, updates = spent
     got = random.randint(3, 26)
-    e = user["energy"] - 1
-    await db.update_user(user["id"], energy=e, opit=user["opit"]+10, almaz=user["almaz"]+got)
+    await db.update_user(user["id"], **updates, opit=user["opit"]+10, almaz=user["almaz"]+got)
     await record_quest(user["id"], 10, amount=user["opit"] + 10, absolute=True)
     if e > 0:
         await reply(msg, f"+{got} алмазов.\n💡 Энергия: {e}, опыт: {user['opit']+10}")
     else:
         await reply(msg, f"+{got} алмазов.\nЭнергия закончилась. ⚠")
-        asyncio.create_task(reset_energy(user["id"]))
-
-async def reset_energy(user_id):
-    await asyncio.sleep(300)
-    u = await db.get_user(user_id)
-    if u and u["energy"] < 10:
-        await db.update_user(user_id, energy=10)
 
 @dp.message(COMMAND_TEXT == "железо")
 async def cmd_iron(msg: Message, user):
@@ -1459,20 +1706,20 @@ async def cmd_gold(msg: Message, user):
 async def cmd_taxi(msg: Message, user):
     if user["opit"] < 3000:
         return await reply(msg, "чтобы таксовать, нужно 3 000 опыта. Копайте и увеличивайте свой опыт! ⚠")
-    if user["energy"] < 1:
+    spent = await _spend_energy(user)
+    if spent is None:
         return await reply(msg, "вы сильно устали.\n⚠ Энергия появляется каждые 5 минут!")
+    energy, updates = spent
     earned = random.randint(987923, 3416011)
-    energy = user["energy"] - 1
-    await db.update_user(user["id"], balance=user["balance"] + earned, energy=energy)
+    await db.update_user(user["id"], **updates, balance=user["balance"] + earned)
     text = f"вы заработали {sp(earned)}$"
     if energy < 1:
         text += "\nЭнергия закончилась. ⚠"
-        asyncio.create_task(reset_energy(user["id"]))
     await reply(msg, text)
 
 @dp.message(COMMAND_TEXT.in_({"взломать", "взлом"}))
 async def cmd_hack_game(msg: Message, user):
-    if user["timers_hack"]:
+    if db.timer_active(user, "timers_hack"):
         return await reply(msg, "вы сможете попробовать снова через 5 минут 😒")
     if random.randint(1, 2) == 1:
         earned = random.randint(156781, 451981)
@@ -1480,9 +1727,9 @@ async def cmd_hack_game(msg: Message, user):
     else:
         earned = random.randint(26981051, 41184185)
         text = f"вам удалось ограбить банк в игре! ✅ Вы заработали {sp(earned)}$"
-    await db.update_user(user["id"], balance=user["balance"] + earned, timers_hack=1)
+    await db.update_user(user["id"], balance=user["balance"] + earned)
+    await db.set_timer(user["id"], "timers_hack", 300)
     await reply(msg, text)
-    asyncio.create_task(reset_timer(user["id"], "timers_hack", 300))
 
 # ----- админ -----
 def _admin_panel_text(level, users, auction_enabled, is_owner=False):
@@ -1674,8 +1921,9 @@ async def cmd_admin_transfers(msg: Message, user):
 async def cmd_admin_deduct(msg: Message, user):
     if user["settings_adm"] < 2:
         return await reply(msg, "команда доступна администраторам 2-го уровня и выше. 🔒")
-    uid = int(msg.text.split()[1])
-    amount = parse_money(msg.text.split()[2])
+    parts = msg.text.split(maxsplit=2)
+    uid = int(parts[1])
+    amount = parse_money(parts[2])
     if amount is None or amount > (1 << 63) - 1:
         return await reply(msg, "укажите корректную сумму для списания. ⚠")
     new_balance = await db.adjust_balance_by_uid(uid, -amount)
@@ -1696,7 +1944,7 @@ async def cmd_admin_deduct(msg: Message, user):
 async def cmd_give(msg: Message, user):
     if user["settings_adm"] < 2:
         return await reply(msg, "команда доступна администраторам 2-го уровня и выше. 🔒")
-    parts = msg.text.split()
+    parts = msg.text.split(maxsplit=2)
     uid = int(parts[1])
     val = parse_money(parts[2])
     if val is None:
@@ -1879,7 +2127,57 @@ async def cmd_unknown(msg: Message, user):
         await reply(msg, text)
 
 # ---------- запуск ----------
+BOT_COMMANDS = [
+    ("help", "Список всех команд"),
+    ("menu", "Открыть меню"),
+    ("profile", "Профиль"),
+    ("balance", "Баланс"),
+    ("bonus", "Ежедневный бонус"),
+    ("top", "Топ по рейтингу"),
+    ("top_money", "Топ по деньгам"),
+    ("shop", "Магазин"),
+    ("sell", "Продать предмет"),
+    ("work", "Работа"),
+    ("transfer", "Передать деньги"),
+    ("bank", "Банк"),
+    ("casino", "Казино"),
+    ("report", "Поддержка"),
+    ("referral", "Пригласить друзей"),
+    ("donate", "Покупка доната"),
+    ("rules", "Правила бота"),
+]
+
+
+async def set_bot_commands():
+    """Задать меню команд, которое Telegram показывает при вводе «/»."""
+    from aiogram.types import BotCommand
+
+    try:
+        await bot.set_my_commands(
+            [BotCommand(command=name, description=desc) for name, desc in BOT_COMMANDS]
+        )
+    except Exception as exc:
+        print(f"Не удалось задать меню команд: {exc}")
+
+
+async def check_token():
+    """Проверить токен бота. Вернуть True, если токен валиден."""
+    try:
+        me = await bot.get_me()
+    except TelegramUnauthorizedError:
+        print("ОШИБКА: неверный токен бота (BOT_TOKEN в config.py).")
+        return False
+    except TelegramNetworkError as exc:
+        print(f"ОШИБКА: нет связи с Telegram: {exc}")
+        return False
+    print(f"Токен валиден: @{me.username}")
+    return True
+
+
 async def main():
+    if not await check_token():
+        return False
+    await set_bot_commands()
     await db.init_db()
     settings = await db.get_settings()
     if not settings.get("auction_enabled", False):
@@ -1897,6 +2195,11 @@ async def main():
     print("  Бот запущен (Python + aiogram)")
     print("-------------------------------")
     await dp.start_polling(bot)
+    return True
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        started = asyncio.run(main())
+    except KeyboardInterrupt:
+        started = True
+    sys.exit(0 if started else 1)

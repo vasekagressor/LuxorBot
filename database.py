@@ -12,7 +12,7 @@ DEFAULT_USER = {
     "zhelezo": 0, "zoloto": 0, "almaz": 0, "bizlvl": 0, "nicklimit": 16,
     "rating": 0, "mention": 1, "ban": 0, "timers_hasWorked": 0,
     "timers_bonus": 0, "timers_poxod": 0, "timers_poxod2": 0,
-    "timers_hack": 0,
+    "timers_hack": 0, "last_energy_at": 0,
     "tag": "", "work": 0, "business": 0, "notifications": 1,
     "exp": 1, "level": 1, "referal": None, "promo": 0,
     "transport_car": 0, "transport_yacht": 0, "transport_airplane": 0,
@@ -168,6 +168,21 @@ CREATE TABLE IF NOT EXISTS captcha_challenges (
 );
 """
 
+# Timers are stored as absolute unix timestamps (0 = not active), so that
+# cooldowns survive bot restarts instead of being lost with in-memory tasks.
+TIMER_COLUMNS = {
+    "timers_bonus": 86400,
+    "timers_poxod": 3600,
+    "timers_poxod2": 86400,
+    "timers_hasWorked": 600,
+    "timers_hack": 300,
+    "timers_safe": 1800,
+    "timers_dice": 60,
+}
+
+ENERGY_MAX = 10
+ENERGY_REGEN_SECONDS = 300
+
 DEFAULT_SETTINGS = {
     "auction_enabled": False,
     "promo_enabled": False,
@@ -199,6 +214,24 @@ async def init_db():
                 await db.execute(
                     "ALTER TABLE users ADD COLUMN {} {}".format(column, definition)
                 )
+        for column in TIMER_COLUMNS:
+            if column not in columns:
+                await db.execute(
+                    "ALTER TABLE users ADD COLUMN {} INTEGER DEFAULT 0".format(column)
+                )
+        if "last_energy_at" not in columns:
+            await db.execute(
+                "ALTER TABLE users ADD COLUMN last_energy_at INTEGER DEFAULT 0"
+            )
+        # Older rows stored 1 as "timer active" without any deadline.
+        # Reset those to 0 so cooldowns work correctly after this update.
+        expired_flags = ", ".join(
+            "{} = CASE WHEN {} > 1000000000 THEN {} ELSE 0 END".format(
+                column, column, column
+            )
+            for column in TIMER_COLUMNS
+        )
+        await db.execute("UPDATE users SET " + expired_flags)
         await db.executescript(FEATURE_TABLES)
         cursor = await db.execute(
             "SELECT 1 FROM quest_migrations WHERE name = ?",
@@ -334,6 +367,57 @@ async def get_all_users():
         cur = await db.execute("SELECT * FROM users")
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+def timer_active(user, column):
+    """Return True while a stored deadline is still in the future."""
+    deadline = (user.get(column) or 0) if isinstance(user, dict) else 0
+    return deadline > time.time()
+
+
+def timer_left(user, column):
+    """Seconds left before the cooldown expires (0 when inactive)."""
+    deadline = (user.get(column) or 0) if isinstance(user, dict) else 0
+    return max(0, int(deadline - time.time()))
+
+
+async def set_timer(user_id, column, seconds):
+    """Store an absolute cooldown deadline and return it."""
+    if column not in TIMER_COLUMNS:
+        raise ValueError("unknown timer column: " + column)
+    deadline = time.time() + seconds
+    await update_user(user_id, **{column: deadline})
+    return deadline
+
+
+async def clear_timer(user_id, column):
+    if column not in TIMER_COLUMNS:
+        raise ValueError("unknown timer column: " + column)
+    await update_user(user_id, **{column: 0})
+
+
+def regen_energy(user):
+    """Energy regenerates 1 point per ENERGY_REGEN_SECONDS based on wall clock.
+
+    Returns updates dict to persist (empty if nothing changed).
+    """
+    now = time.time()
+    energy = user.get("energy") or 0
+    last = user.get("last_energy_at") or 0
+    if energy >= ENERGY_MAX:
+        return {}
+    if last <= 0:
+        last = now
+    gained = int((now - last) // ENERGY_REGEN_SECONDS)
+    if gained <= 0:
+        return {}
+    new_energy = min(ENERGY_MAX, energy + gained)
+    updates = {"energy": new_energy}
+    if new_energy >= ENERGY_MAX:
+        updates["last_energy_at"] = now
+    else:
+        updates["last_energy_at"] = last + gained * ENERGY_REGEN_SECONDS
+    return updates
+
 
 async def get_user_by_uid(uid):
     async with aiosqlite.connect(DB_PATH) as db:

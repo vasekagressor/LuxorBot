@@ -1,3 +1,0 @@
-BOT_TOKEN = "9289584488:AAH5-y16S21YtoOiEAVcnKh2nPgzDuGbRiA"
-OWNER_ID = 117346464
-DB_PATH = "database/bot.db" 

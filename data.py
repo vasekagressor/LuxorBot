@@ -112,6 +112,14 @@ BUSINESSES = [
     {"name":"Gorilla Network","cost":5000000000000,"earn":2000000000,"id":11,"icon":"🦍"},
 ]
 
+LEGACY_BUSINESS_9 = {
+    "name": "Нефтевышка",
+    "cost": 500000000,
+    "earn": 700000,
+    "id": 9,
+    "icon": "🏜",
+}
+
 WORKS = [
     {"name":"Дворник","requiredLevel":1,"min":2000,"max":2500,"id":1},
     {"name":"Сантехник","requiredLevel":3,"min":3750,"max":4000,"id":2},
