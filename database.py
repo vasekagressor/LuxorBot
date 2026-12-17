@@ -13,7 +13,7 @@ DEFAULT_USER = {
     "rating": 0, "mention": 1, "ban": 0, "timers_hasWorked": 0,
     "timers_bonus": 0, "timers_poxod": 0, "timers_poxod2": 0,
     "timers_hack": 0, "last_energy_at": 0,
-    "tag": "", "work": 0, "business": 0, "notifications": 1,
+    "tag": "", "username": "", "work": 0, "business": 0, "notifications": 1,
     "exp": 1, "level": 1, "referal": None, "promo": 0,
     "transport_car": 0, "transport_yacht": 0, "transport_airplane": 0,
     "transport_helicopter": 0, "realty_home": 0, "realty_apartment": 0,
@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS users (
     timers_poxod2 INTEGER DEFAULT 0,
     timers_hack INTEGER DEFAULT 0,
     tag TEXT,
+    username TEXT DEFAULT '',
     work INTEGER DEFAULT 0,
     business INTEGER DEFAULT 0,
     notifications INTEGER DEFAULT 1,
@@ -178,6 +179,7 @@ TIMER_COLUMNS = {
     "timers_hack": 300,
     "timers_safe": 1800,
     "timers_dice": 60,
+    "timers_doublebonus": 1800,
 }
 
 ENERGY_MAX = 10
@@ -209,6 +211,7 @@ async def init_db():
             "boss_power": "INTEGER DEFAULT 1",
             "totem_level": "INTEGER DEFAULT 1",
             "plate": "TEXT DEFAULT ''",
+            "username": "TEXT DEFAULT ''",
         }.items():
             if column not in columns:
                 await db.execute(
@@ -289,6 +292,27 @@ async def reset_user_promos():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET promo = 0")
         await db.commit()
+
+async def transfer_gb(sender_id, recipient_id, amount):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "UPDATE users SET gb = gb - ? WHERE id = ? AND gb >= ?",
+            (amount, sender_id, amount),
+        )
+        if cursor.rowcount != 1:
+            await db.rollback()
+            return False
+        cursor = await db.execute(
+            "UPDATE users SET gb = gb + ? WHERE id = ?",
+            (amount, recipient_id),
+        )
+        if cursor.rowcount != 1:
+            await db.rollback()
+            return False
+        await db.commit()
+        return True
+
 
 async def transfer_balance(sender_id, recipient_id, amount):
     async with aiosqlite.connect(DB_PATH) as db:

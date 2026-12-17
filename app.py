@@ -10,6 +10,7 @@ from datetime import datetime
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -28,7 +29,9 @@ from aiogram.exceptions import (
 )
 
 from config import BOT_TOKEN, OWNER_ID
-from utils import sp, rn, gi, decl, rnd, pick, ROTATE_TEXT
+from utils import (
+    sp, rn, gi, decl, rnd, pick, ROTATE_TEXT, normalize_command_text,
+)
 from data import (CARS, YACHTS, AIRPLANES, HELICOPTERS, HOMES, APARTMENTS,
                   PHONES, PETS, PETSUPD, FARMS, BUSINESSES, LEGACY_BUSINESS_9, WORKS)
 from advanced_systems import (
@@ -39,10 +42,16 @@ from advanced_systems import (
     record_quest,
     register_system_handlers,
 )
+from double_game import DoubleGame, register_double_handlers
 import database as db
 
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
+)
 dp = Dispatcher()
+double = DoubleGame(bot=bot, db=db)
+register_double_handlers(dp, double)
 
 BTC = 6000
 PROMO = {"enabled": False, "used": 0, "limit": 100, "type": "balance", "value": 1000000}
@@ -196,9 +205,34 @@ async def get_or_create(msg: Message):
         )
     return user
 
-async def reply(msg: Message, text: str, keyboard=None):
+def _mention_name(user):
+    tag = (user.get("tag") or "").strip() or user.get("username") or "Игрок"
+    tag = html_escape(tag)
+    username = user.get("username")
+    if username:
+        return f'<a href="https://t.me/{html_escape(username)}">{tag}</a>'
+    return tag
+
+
+def _with_user_mention(user, text):
+    """Добавить упоминание игрока перед текстом, если у него включён «Ник вкл»."""
+    if not user or not user.get("mention"):
+        return text
+    mention_html = _mention_name(user)
+    if text.startswith(mention_html):
+        return text
+    return f"{mention_html}, {text}"
+
+
+async def reply(msg: Message, text: str, keyboard=None, user=None):
     if keyboard is None:
         keyboard = menu_shortcut_keyboard()
+    if user is None:
+        from_user_id = getattr(getattr(msg, "from_user", None), "id", None)
+        if from_user_id is not None:
+            user = await db.get_user(from_user_id)
+    if user is not None:
+        text = _with_user_mention(user, text)
     return await msg.reply(text, reply_markup=keyboard)
 
 def admin_help_text(level):
@@ -233,12 +267,7 @@ async def notify_user(user, text):
         return False
     return True
 
-def lower_command_first_char(text):
-    if isinstance(text, str) and text:
-        return text.lower()
-    return text
-
-COMMAND_TEXT = F.text.func(lower_command_first_char)
+COMMAND_TEXT = F.text.func(normalize_command_text)
 
 def main_keyboard():
     return ReplyKeyboardMarkup(
@@ -572,6 +601,10 @@ async def business_income():
 async def user_middleware(handler, event: Message, data):
     user = await get_or_create(event)
     data["user"] = user
+    username = event.from_user.username if event.from_user else None
+    if username and user.get("username") != username:
+        await db.update_user(user["id"], username=username)
+        user["username"] = username
     message_text = event.text or event.caption or f"[{event.content_type}]"
     chat_type = "private" if event.from_user.id == event.chat.id else "group"
     print(
@@ -604,43 +637,110 @@ async def user_middleware(handler, event: Message, data):
     return await handler(event, data)
 
 # ---------- commands ----------
+HELP_SECTIONS = {
+    "help_fun": (
+        "🍀 Развлекательные",
+        "🍀 Развлекательные команды:\n"
+        "🙊 Анекдот\n↪ Переверни [фраза]\n🔮 Шар [фраза]\n"
+        "📊 Инфа [фраза]\n🔮 Шанс [фраза]\n⚖ Вероятность [фраза]\n"
+        "⚖ Выбери [вариант] или [вариант2]",
+    ),
+    "help_games": (
+        "🚀 Игры",
+        "🚀 Игровые команды:\n"
+        "🎲 Кубик [1-6]\n🎰 Казино [сумма]\n🏁 Гонка\n📈 Краш [коэффициент] [ставка]\n"
+        "📉 Трейд [вверх/вниз] [сумма]\n🥛 Стаканчик [1-3] [сумма]\n🔦 Сейф [2 цифры]\n"
+        "⛏ Копать железо/золото/алмазы\n🚕 Таксовать\n💻 Взломать\n🏕 Поход\n"
+        "📦 Кейсы\n🦍 Босс\n🪐 Планеты\n🖨 Принтеры\n🔨 Аукцион",
+    ),
+    "help_misc": (
+        "📌 Разное",
+        "📌 Разные команды:\n"
+        "💼 Работа\n📈 Бизнес\n🖨 Принтер\n🐒 Питомец\n🔋 Ферма\n🪐 Планета\n"
+        "📦 Кейсы\n📜 Квесты\n🛤 Путь новичка\n👑 Рейтинг\n✒ Ник [имя]\n"
+        "🔗 Рефералы\n🎁 Донат\n🏆 Топ\nℹ Квесты",
+    ),
+}
+
+HELP_BUTTON_ROWS = [
+    [("🍀 Развлекательные", "help:section:help_fun"),
+     ("🚀 Игры", "help:section:help_games")],
+    [("📌 Разное", "help:section:help_misc")],
+]
+
+
+def _help_keyboard():
+    rows = [
+        [InlineKeyboardButton(text=title, callback_data=data)
+         for title, data in row]
+        for row in HELP_BUTTON_ROWS
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _help_text(user):
+    mention = _mention_name(user) if user.get("mention") else ""
+    prefix = f"{mention}, " if mention else ""
+    text = (
+        f"{prefix}мои команды:\n\n"
+        "💼 Бизнес:\n"
+        "⠀⠀📈 Бизнес - статистика\n"
+        "⠀⠀💵 Бизнес снять\n"
+        "⠀⠀✅ Бизнес улучшить\n\n"
+        "🖨 Принтер:\n"
+        "⠀⠀💹 Принтер - статистика\n"
+        "⠀⠀💷 Принтер снять\n"
+        "⠀⠀🎨 Принтер заправить\n\n"
+        "💞 Помощь:\n"
+        "⠀⠀🍀 Развлекательные\n"
+        "⠀⠀🚀 Игры\n"
+        "⠀⠀📌 Разное\n\n"
+        "💡 Основные:\n"
+        "⠀⠀📒 Профиль\n"
+        "⠀⠀💲 Баланс\n"
+        "⠀⠀💰 Банк\n"
+        "⠀⠀🚗 Магазин\n"
+        "⠀⠀👔 Гардероб\n"
+        "⠀⠀🎰 Казино\n\n"
+        "📱 [вкл/выкл] - автоматические кнопки\n"
+        "🆘 Репорт [фраза] - ошибки или пожелания"
+    )
+    if user.get("settings_adm", 0) >= 1:
+        text += "\n\n🛡 Админка — команды управления: «Админка» или «Помощь админ»."
+    return text
+
+
 @dp.message(COMMAND_TEXT == "помощь")
 @dp.message(COMMAND_TEXT == "📚 помощь")
 @dp.message(COMMAND_TEXT.in_({"commands", "cmds", "menu", "начать"}))
 @dp.message(Command("start", "help", "помощь", "команды", "меню", ignore_case=True))
 async def cmd_help(msg: Message, user):
-    text = (
-        "мои команды:\n\n"
-        "🍀 Развлекательные:\n🙊 Анекдот\n↪ Переверни [фраза]\n🔮 Шар [фраза]\n📊 Инфа [фраза]\n⚖ Выбери [фраза] или [фраза2]\n\n"
-        "🚀 Игры:\n🎲 Кубик [1-6]\n🎰 Казино [сумма]\n📈 Трейд [вверх/вниз] [сумма]\n"
-        "🥛 Стаканчик [1-3] [сумма]\n🔦 Сейф [2 цифры]\n🍂 Копать\n"
-        "🚕 Таксовать\n💻 Взломать\n🏕 Поход\n📈 Краш [коэффициент] [ставка]\n\n"
-        "🎮 Игры - список мини-игр\n\n"
-        "👔 Работа - список работ\n🔨 Работать\n❌ Уволиться\n\n"
-        "💼 Бизнес:\n📈 Бизнес - статистика\n💵 Бизнес снять\n✅ Бизнес улучшить\n\n"
-        "🌌 Развитие:\n🛤 Путь новичка - задания и награды\n🪐 Планеты - список планет\n🪐 Планета - прогресс\n🚀 Планета изучить - начать исследование\n🦍 Босс - удар и сила\n"
-        "📦 Кейсы - покупка и открытие\n🖨 Принтеры - денежные принтеры\n"
-        "📜 Квесты - задания и награды\n\n"
-        "🌽 Питомцы:\n🐒 Питомец\n🐪 Питомец поход\n🌟 Питомец улучшить\n\n"
-        "🔥 Полезное:\n📠 Реши [пример]\n📊 Курс\n\n"
-        "💡 Разное:\n📒 Профиль\n💲 Баланс\n💰 Банк [сумма/снять сумма]\n👑 Рейтинг\n✒ Ник [ник/вкл/выкл]\n"
-        "🛒 Магазин\n➖ Продать [предмет]\n🔋 Ферма\n🤝 Передать [id] [сумма]\n🏆 Топ\n💎 Бонус\n"
-        "👪 Брак [id]\n⠀ ⠀Браки\n💔 Развод\n⌚ Дата [id]\n🎁 Донат\n\n"
-        "🆘 Репорт [фраза]"
-    )
-    if user["settings_adm"] >= 1:
-        text += "\n\n🛡 Админка — команды управления: «Админка» или «Помощь админ»."
-    await msg.reply(text, reply_markup=_menu_sections_keyboard(user))
+    await msg.reply(_help_text(user), reply_markup=_help_keyboard())
+
+
+@dp.message(COMMAND_TEXT == "развлекательные")
+async def cmd_help_fun(msg: Message, user):
+    await reply(msg, HELP_SECTIONS["help_fun"][1])
+
 
 @dp.message(COMMAND_TEXT == "игры")
-async def cmd_games(msg: Message, user):
-    await reply(
-        msg,
-        'игры:\n🎲 Кубик [1-6]\n🎰 Казино [сумма]\n📈 Краш [коэффициент] [ставка]\n'
-        '📉 Трейд [вверх/вниз] [сумма]\n🥛 Стаканчик [1-3] [сумма]\n'
-        '🔦 Сейф [10-99]\n🍂 Копать\n🏕 Поход\n📦 Кейсы\n🦍 Босс\n'
-        '🪐 Планеты\n🖨 Принтеры',
-    )
+async def cmd_help_games(msg: Message, user):
+    await reply(msg, HELP_SECTIONS["help_games"][1])
+
+
+@dp.message(COMMAND_TEXT == "разное")
+async def cmd_help_misc(msg: Message, user):
+    await reply(msg, HELP_SECTIONS["help_misc"][1])
+
+
+@dp.callback_query(F.data.startswith("help:section:"))
+async def handle_help_section(callback: CallbackQuery):
+    section_id = callback.data.split(":", 2)[2]
+    section = HELP_SECTIONS.get(section_id)
+    if not section:
+        return await callback.answer("Раздел не найден.", show_alert=True)
+    await callback.answer()
+    await callback.message.answer(section[1], reply_markup=_help_keyboard())
 
 @dp.message(COMMAND_TEXT.in_({"путь", "путь новичка", "🛤 путь новичка"}))
 async def cmd_newbie_path(msg: Message, user):
@@ -803,7 +903,7 @@ async def cmd_choose(msg: Message, user):
 async def cmd_donate(msg: Message, user):
     await reply(msg, "узнать список товаров и купить донат в автоматическом режиме можно на нашем сайте: https://www.donationalerts.com/r/teenloff ✅")
 
-@dp.message(COMMAND_TEXT == "профиль" or COMMAND_TEXT == "проф")
+@dp.message(COMMAND_TEXT.in_({"профиль", "проф"}))
 async def cmd_profile(msg: Message, user):
     text = (
         f"🔎 ID: {user['uid']}\n"
@@ -1362,6 +1462,122 @@ async def cmd_crash_help(msg: Message, user):
         "Например: «Краш 1.20 10к». Коэффициент: от 1.01 до 10."
     )
 
+def _crash_frame(crash_at: float, win: bool, target: float,
+                 progress: float = 1.0, final: bool = False):
+    """Один кадр графика краш-игры. progress 0..1 — сколько кривой нарисовано."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    width, height = 640, 400
+    bg = (14, 22, 26)
+    green = (46, 231, 138)
+    grid_color = (40, 60, 68)
+    white = (228, 238, 242)
+    red = (235, 87, 87)
+
+    image = Image.new("RGB", (width, height), bg)
+    draw = ImageDraw.Draw(image)
+
+    left, top, right, bottom = 60, 34, width - 44, height - 52
+    plot_w, plot_h = right - left, bottom - top
+
+    def font(size, bold=False):
+        try:
+            name = "arialbd.ttf" if bold else "arial.ttf"
+            return ImageFont.truetype(name, size)
+        except Exception:
+            return ImageFont.load_default()
+
+    f_axis = font(13)
+    f_big = font(52, bold=True)
+    f_small = font(15, bold=True)
+
+    def y_for(mult):
+        frac = (mult - 1.0) / 9.0
+        return bottom - frac * plot_h
+
+    for mult in (1, 2, 4, 6, 8, 10):
+        y = y_for(mult)
+        draw.line([(left, y), (right, y)], fill=grid_color, width=1)
+        draw.text((left - 10, y - 8), f"{mult}x", font=f_axis, fill=(140, 160, 168), anchor="ra")
+
+    for t in (0, 10, 20, 30, 40, 50):
+        x = left + plot_w * t / 50
+        draw.line([(x, bottom), (x, bottom + 5)], fill=grid_color, width=2)
+        draw.text((x, bottom + 10), f"{t}s", font=f_axis, fill=(140, 160, 168), anchor="ma")
+
+    draw.line([(left, bottom), (right, bottom)], fill=(70, 95, 105), width=2)
+    draw.line([(left, top), (left, bottom)], fill=(70, 95, 105), width=2)
+
+    steps = 200
+    upto = max(1, int(steps * progress))
+    points = []
+    for i in range(upto + 1):
+        frac_t = i / steps
+        mult = 1.0 + (crash_at - 1.0) * (frac_t ** 2.2)
+        x = left + plot_w * frac_t
+        points.append((x, y_for(mult)))
+
+    fill_color = green if win else red
+    poly = points + [(points[-1][0], bottom), (points[0][0], bottom)]
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.polygon(poly, fill=fill_color + (60,))
+    image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    draw = ImageDraw.Draw(image)
+
+    draw.line(points, fill=fill_color, width=4, joint="curve")
+
+    ex, ey = points[-1]
+    draw.ellipse([ex - 6, ey - 6, ex + 6, ey + 6], fill=fill_color)
+
+    if final:
+        draw.ellipse([ex - 13, ey - 13, ex + 13, ey + 13], outline=fill_color, width=3)
+        draw.ellipse([ex - 21, ey - 21, ex + 21, ey + 21], outline=fill_color, width=1)
+
+    # коэффициент по центру: текущий множитель на конце кривой
+    tip_mult = 1.0 + (crash_at - 1.0) * (progress ** 2.2)
+    label = f"{tip_mult:.2f}x"
+    tw = draw.textlength(label, font=f_big)
+    cx, cy = (left + right) / 2, (top + bottom) / 2 - 40
+    draw.text((cx - tw / 2 + 3, cy + 3), label, font=f_big, fill=(0, 0, 0))
+    draw.text((cx - tw / 2, cy), label, font=f_big, fill=fill_color)
+
+    if target > 1.01:
+        draw.text((right - 8, top + 6), f"цель {target:.2f}x", font=f_small,
+                  fill=white, anchor="ra")
+
+    return image
+
+
+def render_crash_gif(crash_at: float, win: bool, target: float,
+                     frames: int = 28, duration: int = 55, hold: int = 2000):
+    """Собрать анимированный GIF краша и вернуть байты.
+
+    Последний кадр с коэффициентом краша задерживается на hold миллисекунд.
+    """
+    import io
+    from PIL import Image
+
+    images = [
+        _crash_frame(crash_at, win, target, progress=(i + 1) / frames,
+                     final=(i == frames - 1))
+        for i in range(frames)
+    ]
+    durations = [duration] * (frames - 1) + [hold]
+    out = io.BytesIO()
+    images[0].save(
+        out,
+        format="GIF",
+        save_all=True,
+        append_images=images[1:],
+        duration=durations,
+        loop=0,
+        optimize=True,
+    )
+    out.seek(0)
+    return out
+
+
 @dp.message(COMMAND_TEXT.regexp(r"^краш\s+(\d+(?:\.\d+)?)\s+(.+)$"))
 async def cmd_crash(msg: Message, user):
     parts = msg.text.split(maxsplit=2)
@@ -1374,23 +1590,27 @@ async def cmd_crash(msg: Message, user):
     if amount > user["balance"]:
         return await reply(msg, "у вас недостаточно денег для этой ставки. ❌")
     crash_at = max(1.0, min(10.0, random.expovariate(1.2) + 1))
-    if crash_at >= target:
+    win = crash_at >= target
+    if win:
         profit = int(amount * (target - 1))
         new_balance = user["balance"] + profit
         await db.update_user(user["id"], balance=new_balance)
-        await reply(
-            msg,
+        caption = (
             f"вы выиграли {sp(profit)}$ с коэффициентом {target:.2f}x\n"
-            f"📈 На графике выпал коэффициент {crash_at:.2f}x",
+            f"📈 На графике выпал коэффициент {crash_at:.2f}x"
         )
     else:
         new_balance = user["balance"] - amount
         await db.update_user(user["id"], balance=new_balance)
-        await reply(
-            msg,
+        caption = (
             f"вы проиграли {sp(amount)}$ ❌\n"
-            f"📉 На графике выпал коэффициент {crash_at:.2f}x",
+            f"📉 На графике выпал коэффициент {crash_at:.2f}x"
         )
+    gif = render_crash_gif(crash_at, win, target)
+    await msg.reply_animation(
+        animation=BufferedInputFile(gif.getvalue(), filename="crash.gif"),
+        caption=caption,
+    )
 
 @dp.message(COMMAND_TEXT.regexp(r"^трейд\s+(вверх|вниз)\s+(.+)$"))
 async def cmd_trade(msg: Message, user):
@@ -1474,7 +1694,7 @@ async def cmd_top(msg: Message, user):
         lines.append(f"{medal} {u['tag']} — 👑{sp(u['rating'])} | ${rn(u['balance'])}")
     my_rank = next((i+1 for i, u in enumerate(sorted(users, key=lambda x: x["rating"], reverse=True)) if u["id"] == user["id"]), "?")
     text = "топ игроков:\n" + "\n".join(lines) + f"\n—————————————————\n{my_rank}. {user['tag']} — 👑{sp(user['rating'])} | ${rn(user['balance'])}"
-    await reply(msg, text)
+    await reply(msg, text, user=user)
 
 @dp.message(COMMAND_TEXT.in_({"топ деньги", "топ по деньгам", "топ баланс"}))
 async def cmd_top_money(msg: Message, user):
@@ -1487,7 +1707,7 @@ async def cmd_top_money(msg: Message, user):
         lines.append(f"{medal} {u['tag']} — ${sp(u['balance'])}")
     my_rank = next((i+1 for i, u in enumerate(ordered) if u["id"] == user["id"]), "?")
     text = "💰 топ игроков по деньгам:\n" + "\n".join(lines) + f"\n—————————————————\n{my_rank}. {user['tag']} — ${sp(user['balance'])}"
-    await reply(msg, text)
+    await reply(msg, text, user=user)
 
 # ----- бонус -----
 @dp.message(COMMAND_TEXT.in_({"бонус", "🔑 бонус"}))
@@ -2191,10 +2411,11 @@ async def main():
     })
     asyncio.create_task(btc_updater())
     asyncio.create_task(business_income())
+    asyncio.create_task(double.run())
+    await dp.start_polling(bot)
     print("-------------------------------")
     print("  Бот запущен (Python + aiogram)")
     print("-------------------------------")
-    await dp.start_polling(bot)
     return True
 
 if __name__ == "__main__":

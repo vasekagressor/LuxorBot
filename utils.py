@@ -1,5 +1,43 @@
 import random
 
+COMMAND_ALIASES = {
+    "help": "помощь",
+    "commands": "помощь",
+    "cmds": "помощь",
+    "menu": "меню",
+    "profile": "профиль",
+    "balance": "баланс",
+    "bonus": "бонус",
+    "top": "топ",
+    "top_money": "топ деньги",
+    "shop": "магазин",
+    "sell": "продать",
+    "work": "работа",
+    "transfer": "передать",
+    "bank": "банк",
+    "casino": "казино",
+    "report": "репорт",
+    "referral": "реф",
+    "donate": "донат",
+    "rules": "правила",
+}
+
+
+def normalize_command_text(text):
+    """Нижний регистр + соответствие slash-команды и английских алиасов русским словам."""
+    if not isinstance(text, str) or not text:
+        return text
+    lowered = text.lower()
+    stripped = lowered.lstrip("/")
+    parts = stripped.split(maxsplit=1)
+    command = parts[0].split("@")[0]
+    alias = COMMAND_ALIASES.get(command)
+    if alias is None:
+        return lowered
+    rest = parts[1] if len(parts) > 1 else ""
+    return alias if not rest else f"{alias} {rest}"
+
+
 def sp(int_):
     int_ = str(int(int_))
     parts = []
